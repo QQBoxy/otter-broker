@@ -1,0 +1,1 @@
+{"name":"otter-broker","version":"0.1.0","private":true,"type":"module","scripts":{"test":"sh test/run.sh"},"devDependencies":{"mqtt":"5.17.0","wrangler":"4.158.0"}}

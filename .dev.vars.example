@@ -1,0 +1,4 @@
+FAN_USER=example-device
+FAN_SECRET=replace-with-random-device-secret
+PUBLISH_TOKEN=replace-with-different-random-publisher-token
+BROKER_TOPIC=example/fan/command
