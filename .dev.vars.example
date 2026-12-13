@@ -1,4 +1,2 @@
-FAN_USER=example-device
-FAN_SECRET=replace-with-random-device-secret
-PUBLISH_TOKEN=replace-with-different-random-publisher-token
-BROKER_TOPIC=example/fan/command
+BACKEND_TOKEN="replace-with-a-unique-backend-token"
+DEVICE_TOKENS_JSON='{"A":"replace-with-a-unique-device-a-token","B":"replace-with-a-unique-device-b-token"}'
