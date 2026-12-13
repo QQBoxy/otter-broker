@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
 import { pilotCredentials } from './pilot-auth.js'
+import { TopicRelay, topicUpgrade } from './topics.js'
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
 const TOKEN = /^[A-Za-z0-9._~+/=-]{24,256}$/
@@ -55,6 +56,7 @@ async function equal(a, b) {
 export default {
   async fetch(req, env) {
     if (req.method === 'GET' && new URL(req.url).pathname === '/health') return json({ ok: true })
+    if (new URL(req.url).pathname === '/v1/ws') return topicUpgrade(req, env, equal)
     const target = route(req)
     if (!target) return fail('not_found', 404)
     const auth = await authConfig(env)
@@ -125,7 +127,22 @@ export class Broker extends DurableObject {
     this.sql.exec('CREATE INDEX IF NOT EXISTS completed_commands ON commands(result_cursor) WHERE result_cursor IS NOT NULL')
   }
 
+  topicRelay() {
+    return this.topics ??= new TopicRelay(this.ctx)
+  }
+
+  webSocketMessage(ws, raw) {
+    // Existing device-relay streams are server-push only.
+    if (ws.deserializeAttachment()?.client) return this.topicRelay().message(ws, raw)
+    ws.close(1008, 'read-only stream')
+  }
+
+  alarm() {
+    this.topicRelay().alarm()
+  }
+
   async fetch(req) {
+    if (new URL(req.url).pathname === '/v1/ws') return this.topicRelay().connect(req)
     const target = route(req)
     if (!target) return fail('not_found', 404)
     const url = new URL(req.url)
@@ -220,7 +237,6 @@ export class Broker extends DurableObject {
     return new Response(null, { status: 101, webSocket: client })
   }
 
-  webSocketMessage(socket) { socket.close(1008, 'read-only stream') }
   webSocketClose(socket, code) { socket.close(code === 1005 || code === 1006 ? 1000 : code) }
   webSocketError(socket) { socket.close(1011, 'stream error') }
 }
