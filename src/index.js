@@ -1,242 +1,165 @@
 import { DurableObject } from 'cloudflare:workers'
-import { pilotCredentials } from './pilot-auth.js'
-import { TopicRelay, topicUpgrade } from './topics.js'
 
-const ID = /^[A-Za-z0-9_-]{1,64}$/
+const TTL = 30_000
+const MAX_FRAME = 4096
+const MAX_TOPICS = 16
+const MAX_BUFFER = 2048
+const WINDOW = 16
 const TOKEN = /^[A-Za-z0-9._~+/=-]{24,256}$/
-const ROUTE = /^\/devices\/([A-Za-z0-9_-]{1,64})\/(commands|results|events|stream)(?:\/([A-Za-z0-9_-]{1,64}))?$/
+const CLIENT = /^[A-Za-z0-9_-]{1,64}$/
+const TOPIC = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/
 const encoder = new TextEncoder()
-const HISTORY = 256
-const MAX_PENDING = 64
-const MAX_BODY = 4096
-const STREAM_ROLE = 'x-otter-internal-stream-role'
+const json = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } })
+const respond = (error, status) => json({ error }, status)
 
-function json(body, status = 200) {
-  return Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } })
-}
-function fail(error, status) { return json({ error }, status) }
-function route(req) {
-  const match = ROUTE.exec(new URL(req.url).pathname)
-  if (!match) return null
-  const [, deviceId, collection, commandId] = match
-  const key = [req.method, collection, commandId ? 'item' : 'list'].join(' ')
-  switch (key) {
-    case 'GET commands list': return { deviceId, op: 'pending', role: 'device' }
-    case 'PUT commands item': return { deviceId, commandId, op: 'command', role: 'backend' }
-    case 'PUT results item': return { deviceId, commandId, op: 'result', role: 'device' }
-    case 'GET results item': return { deviceId, commandId, op: 'result-status', role: 'backend' }
-    case 'GET events list': return { deviceId, op: 'events', role: 'backend' }
-    case 'GET stream list': return { deviceId, op: 'stream', role: 'stream' }
-    default: return null
-  }
-}
-async function authConfig(env) {
-  // Never fall back to the pilot if even one permanent credential is configured.
-  if (env.BACKEND_TOKEN === undefined && env.DEVICE_TOKENS_JSON === undefined)
-    return pilotCredentials(env.PASSWORD)
-  try {
-    if (!TOKEN.test(env.BACKEND_TOKEN ?? '')) return null
-    const devices = JSON.parse(env.DEVICE_TOKENS_JSON ?? 'null')
-    if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return null
-    const entries = Object.entries(devices)
-    const configured = new Set([env.BACKEND_TOKEN])
-    for (const [id, token] of entries) {
-      if (!ID.test(id) || typeof token !== 'string' || !TOKEN.test(token) || configured.has(token)) return null
-      configured.add(token)
-    }
-    return { backend: env.BACKEND_TOKEN, devices: new Map(entries) }
-  } catch { return null }
-}
 async function equal(a, b) {
-  const hash = s => crypto.subtle.digest('SHA-256', encoder.encode(s))
+  const hash = value => crypto.subtle.digest('SHA-256', encoder.encode(value))
   const [x, y] = await Promise.all([hash(a), hash(b)])
   return crypto.subtle.timingSafeEqual(x, y)
 }
 
 export default {
-  async fetch(req, env) {
-    if (req.method === 'GET' && new URL(req.url).pathname === '/health') return json({ ok: true })
-    if (new URL(req.url).pathname === '/v1/ws') return topicUpgrade(req, env, equal)
-    const target = route(req)
-    if (!target) return fail('not_found', 404)
-    const auth = await authConfig(env)
-    if (!auth) return fail('auth_not_configured', 503)
-    const match = /^Bearer ([^ ]+)$/i.exec(req.headers.get('Authorization') ?? '')
-    if (!match) return fail('unauthorized', 401)
-    const token = match[1]
-    if (!TOKEN.test(token)) return fail('forbidden', 403)
-    const deviceToken = auth.devices.get(target.deviceId)
-    const backend = target.role !== 'device' && await equal(token, auth.backend)
-    if (!backend && (target.role === 'backend' || !deviceToken || !await equal(token, deviceToken)))
-      return fail('forbidden', 403)
-    if (!deviceToken) return fail('device_not_found', 404)
-
-    // Secrets are checked at the public entry point and never forwarded to storage.
-    const headers = new Headers(req.headers)
-    headers.delete('Authorization')
-    headers.delete(STREAM_ROLE)
-    if (target.op === 'stream') headers.set(STREAM_ROLE, backend ? 'backend' : 'device')
-    return env.BROKER.getByName('device-relay:v1:' + target.deviceId).fetch(new Request(req, { headers }))
+  fetch(req, env) {
+    const path = new URL(req.url).pathname
+    if (path === '/v1/ws') return upgrade(req, env)
+    if (path === '/health' && req.method === 'GET') return json({ ok: true })
+    return respond('not_found', 404)
   },
 }
 
-async function requestBody(req, kind) {
-  if (!/^application\/json(?:\s*;|$)/i.test(req.headers.get('Content-Type') ?? '') || !req.body)
-    return { error: fail('expected_json', 415) }
-  const reader = req.body.getReader()
-  const bytes = new Uint8Array(MAX_BODY)
-  let size = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value.length > MAX_BODY - size) {
-        await reader.cancel()
-        return { error: fail('body_too_large', 413) }
-      }
-      bytes.set(value, size)
-      size += value.length
-    }
-    const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)))
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return { error: fail('invalid_body', 400) }
-    if (kind === 'command' && typeof data.type === 'string' && ID.test(data.type))
-      return { value: { type: data.type, payload: data.payload ?? null } }
-    if (kind === 'result' && typeof data.ok === 'boolean')
-      return { value: { ok: data.ok, payload: data.payload ?? null } }
-    return { error: fail('invalid_body', 400) }
-  } catch { return { error: fail('invalid_body', 400) } }
-  finally { reader.releaseLock() }
+async function upgrade(req, env) {
+  if (req.method !== 'GET') return respond('method_not_allowed', 405)
+  const token = env.BROKER_TOKEN
+  if (typeof token !== 'string' || !TOKEN.test(token))
+    return respond('broker_token_not_configured', 503)
+  const supplied = /^Bearer ([A-Za-z0-9._~+/=-]{24,256})$/i.exec(req.headers.get('Authorization') ?? '')?.[1]
+  if (!supplied || !await equal(token, supplied)) return respond('unauthorized', 401)
+  if (req.headers.get('Upgrade')?.toLowerCase() !== 'websocket')
+    return respond('websocket_required', 426)
+  if (!CLIENT.test(req.headers.get('X-Client-ID') ?? ''))
+    return respond('invalid_client_id', 400)
+  const headers = new Headers(req.headers)
+  headers.delete('Authorization')
+  return env.BROKER.getByName('topic-broker:v1').fetch(new Request(req, { headers }))
 }
 
 export class Broker extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env)
     this.sql = ctx.storage.sql
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS events (
-      cursor INTEGER PRIMARY KEY AUTOINCREMENT,
-      event TEXT NOT NULL
-    )`)
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS commands (
-      id TEXT PRIMARY KEY,
-      command_event TEXT NOT NULL,
-      command_cursor INTEGER NOT NULL,
-      result_event TEXT,
-      result_cursor INTEGER
-    )`)
-    this.sql.exec('CREATE INDEX IF NOT EXISTS pending_commands ON commands(command_cursor) WHERE result_event IS NULL')
-    this.sql.exec('CREATE INDEX IF NOT EXISTS completed_commands ON commands(result_cursor) WHERE result_cursor IS NOT NULL')
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS topic_messages (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS topic_sequence ON topic_messages(topic, seq);
+    CREATE INDEX IF NOT EXISTS topic_expiry ON topic_messages(expires);
+    CREATE TABLE IF NOT EXISTS topic_progress (
+      client TEXT NOT NULL, topic TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(client, topic)
+    );`)
   }
 
-  topicRelay() {
-    return this.topics ??= new TopicRelay(this.ctx)
+  fetch(req) {
+    const client = req.headers.get('X-Client-ID') ?? ''
+    if (!CLIENT.test(client)) return respond('invalid_client_id', 400)
+    const [socket, server] = Object.values(new WebSocketPair())
+    for (const previous of this.ctx.getWebSockets(client)) {
+      previous.serializeAttachment({ inactive: true })
+      previous.close(4001, 'Client ID replaced')
+    }
+    this.ctx.acceptWebSocket(server, [client])
+    server.serializeAttachment({ client, topics: [] })
+    this.send(server, { type: 'ready' })
+    return new Response(null, { status: 101, webSocket: socket })
   }
 
-  webSocketMessage(ws, raw) {
-    // Existing device-relay streams are server-push only.
-    if (ws.deserializeAttachment()?.client) return this.topicRelay().message(ws, raw)
-    ws.close(1008, 'read-only stream')
+  send(ws, frame) {
+    try {
+      if (ws.readyState !== WebSocket.OPEN) return false
+      ws.send(JSON.stringify(frame))
+      return true
+    } catch { return false }
   }
+
+  progress(client, topic) {
+    return this.sql.exec('SELECT seq FROM topic_progress WHERE client=? AND topic=?', client, topic).toArray()[0]?.seq
+  }
+
+  deliver(ws, session, sub) {
+    const now = Date.now()
+    const confirmed = this.progress(session.client, sub.topic)
+    const rows = this.sql.exec(
+      'SELECT seq,payload FROM topic_messages WHERE topic=? AND seq>? AND expires>? ORDER BY seq LIMIT ?',
+      sub.topic, confirmed, now, WINDOW).toArray()
+    for (const row of rows) {
+      if (row.seq <= sub.sent) continue
+      if (!this.send(ws, { type: 'message', topic: sub.topic, payload: JSON.parse(row.payload), deliveryId: row.seq })) break
+      sub.sent = row.seq
+    }
+    ws.serializeAttachment(session)
+  }
+
+  async webSocketMessage(ws, raw) {
+    const session = ws.deserializeAttachment()
+    if (!session || session.inactive) return
+    const reject = error => this.send(ws, { type: 'error', error })
+    if (typeof raw !== 'string' || raw.length > MAX_FRAME || encoder.encode(raw).length > MAX_FRAME)
+      return reject('invalid_frame')
+    let data
+    try { data = JSON.parse(raw) } catch { return reject('invalid_json') }
+    if (!data || typeof data.topic !== 'string' || data.topic.length > 128 || !TOPIC.test(data.topic))
+      return reject('invalid_topic')
+    const topic = data.topic
+    const sub = session.topics.find(item => item.topic === topic)
+    if (data.type === 'subscribe') {
+      if (sub) return this.send(ws, { type: 'subscribed', topic })
+      if (session.topics.length >= MAX_TOPICS) return reject('subscription_limit')
+      // A new subscription starts at the current head, not at another client's backlog.
+      const latest = this.sql.exec('SELECT COALESCE(MAX(seq),0) AS seq FROM topic_messages').one().seq
+      this.sql.exec('INSERT OR IGNORE INTO topic_progress VALUES(?,?,?)', session.client, topic, latest)
+      const added = { topic, sent: this.progress(session.client, topic) }
+      session.topics.push(added)
+      this.send(ws, { type: 'subscribed', topic })
+      this.deliver(ws, session, added)
+      return
+    }
+    if (data.type === 'unsubscribe') {
+      session.topics = session.topics.filter(item => item !== sub)
+      ws.serializeAttachment(session)
+      this.sql.exec('DELETE FROM topic_progress WHERE client=? AND topic=?', session.client, topic)
+      return this.send(ws, { type: 'unsubscribed', topic })
+    }
+    if (data.type === 'ack') {
+      const id = data.deliveryId
+      if (!sub || !Number.isSafeInteger(id) || id < 1 || id > sub.sent) return reject('invalid_ack')
+      // ACK is cumulative: the subscriber confirms all previously offered messages for this topic.
+      const belongs = this.sql.exec('SELECT 1 FROM topic_messages WHERE seq=? AND topic=?', id, topic).toArray().length
+      if (belongs) this.sql.exec(
+        'UPDATE topic_progress SET seq=MAX(seq,?) WHERE client=? AND topic=?', id, session.client, topic)
+      this.deliver(ws, session, sub)
+      return
+    }
+    if (Object.keys(data).length !== 2 || !Object.hasOwn(data, 'payload')) return reject('invalid_message')
+    const now = Date.now()
+    this.sql.exec('DELETE FROM topic_messages WHERE expires<=?', now)
+    if (this.sql.exec('SELECT COUNT(*) AS count FROM topic_messages').one().count >= MAX_BUFFER)
+      return reject('buffer_full')
+    this.sql.exec('INSERT INTO topic_messages(topic,payload,expires) VALUES(?,?,?)', topic, JSON.stringify(data.payload), now + TTL)
+    for (const peer of this.ctx.getWebSockets()) {
+      const target = peer.deserializeAttachment()
+      const subscribed = target?.topics?.find(item => item.topic === topic)
+      if (subscribed) this.deliver(peer, target, subscribed)
+    }
+    this.send(ws, { type: 'published', topic })
+    // Each write prunes old rows; this alarm also prunes them after the last publisher goes quiet.
+    await this.ctx.storage.setAlarm(now + TTL)
+  }
+
+  webSocketClose(socket, code) {
+    socket.close(code === 1005 || code === 1006 ? 1000 : code)
+  }
+
+  webSocketError(socket) { socket.close(1011, 'stream error') }
 
   alarm() {
-    this.topicRelay().alarm()
+    this.sql.exec('DELETE FROM topic_messages WHERE expires<=?', Date.now())
   }
-
-  async fetch(req) {
-    if (new URL(req.url).pathname === '/v1/ws') return this.topicRelay().connect(req)
-    const target = route(req)
-    if (!target) return fail('not_found', 404)
-    const url = new URL(req.url)
-    const { op, commandId } = target
-    if (op === 'pending') {
-      const commands = this.sql.exec('SELECT command_event FROM commands WHERE result_event IS NULL ORDER BY command_cursor LIMIT 5')
-        .toArray().map(row => JSON.parse(row.command_event))
-      // A small first page keeps the polling response practical for low-memory devices.
-      return json({ commands: commands.slice(0, 4), hasMore: commands.length > 4 })
-    }
-    if (op === 'result-status') {
-      const row = this.getCommand(commandId)
-      if (!row) return fail('command_not_found', 404)
-      return json(row.result_event
-        ? { status: 'reported', result: JSON.parse(row.result_event) }
-        : { status: 'pending', result: null })
-    }
-    if (op === 'events' || op === 'stream') return this.readEvents(req, url, op)
-    const { value, error } = await requestBody(req, op)
-    if (error) return error
-    const outcome = this.ctx.storage.transactionSync(() => this.mutate(target, value))
-    if (outcome.error) return fail(outcome.error, outcome.status)
-    if (!outcome.duplicate) {
-      const frame = JSON.stringify({ type: 'event', event: outcome.event })
-      const sockets = op === 'result' ? this.ctx.getWebSockets('backend') : this.ctx.getWebSockets()
-      for (const socket of sockets) {
-        try { socket.send(frame) } catch {
-          try { socket.close(1011, 'delivery failed; reconnect with cursor') } catch {}
-        }
-      }
-    }
-    return json({ event: outcome.event, duplicate: outcome.duplicate }, outcome.duplicate ? 200 : 201)
-  }
-
-  getCommand(id) {
-    return this.sql.exec('SELECT command_event, result_event FROM commands WHERE id = ?', id).toArray()[0]
-  }
-
-  mutate({ op, deviceId, commandId }, value) {
-    const row = this.getCommand(commandId)
-    if (op === 'result' && !row) return { error: 'command_not_found', status: 404 }
-    const original = op === 'command' ? row?.command_event : row?.result_event
-    if (original) {
-      const event = JSON.parse(original)
-      return JSON.stringify(event.data) === JSON.stringify(value)
-        ? { event, duplicate: true } : { error: 'id_conflict', status: 409 }
-    }
-    if (op === 'command' && this.sql.exec('SELECT COUNT(*) AS n FROM commands WHERE result_event IS NULL').one().n >= MAX_PENDING)
-      return { error: 'device_queue_full', status: 409 }
-
-    const { cursor } = this.sql.exec("INSERT INTO events(event) VALUES ('') RETURNING cursor").one()
-    const event = { cursor, kind: op, deviceId, commandId, at: new Date().toISOString(), data: value }
-    const serialized = JSON.stringify(event)
-    this.sql.exec('UPDATE events SET event = ? WHERE cursor = ?', serialized, cursor)
-    if (op === 'command')
-      this.sql.exec('INSERT INTO commands(id, command_event, command_cursor) VALUES (?, ?, ?)', commandId, serialized, cursor)
-    else
-      this.sql.exec('UPDATE commands SET result_event = ?, result_cursor = ? WHERE id = ?', serialized, cursor, commandId)
-    this.sql.exec('DELETE FROM events WHERE cursor <= ?', cursor - HISTORY)
-    this.sql.exec('DELETE FROM commands WHERE result_cursor <= ?', cursor - HISTORY)
-    return { event, duplicate: false }
-  }
-
-  readEvents(req, url, op) {
-    const stream = op === 'stream'
-    if (stream && req.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return fail('websocket_required', 426)
-    const { oldestCursor, latestCursor } = this.sql.exec(
-      'SELECT COALESCE(MIN(cursor), 0) AS oldestCursor, COALESCE(MAX(cursor), 0) AS latestCursor FROM events').one()
-    const raw = url.searchParams.get('after') ?? (stream ? String(latestCursor) : '0')
-    const after = Number(raw)
-    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(after)) return fail('invalid_cursor', 400)
-    if (after > latestCursor) return json({ error: 'cursor_ahead', latestCursor }, 409)
-    if (oldestCursor > 0 && after < oldestCursor - 1)
-      return json({ error: 'cursor_expired', oldestCursor, latestCursor, resumeAfter: oldestCursor - 1 }, 410)
-
-    const role = stream ? req.headers.get(STREAM_ROLE) : null
-    if (stream && role !== 'device' && role !== 'backend') return fail('forbidden', 403)
-    const take = stream ? HISTORY : 50
-    const rows = this.sql.exec('SELECT event FROM events WHERE cursor > ? ORDER BY cursor LIMIT ?', after, take + 1).toArray()
-    const events = rows.slice(0, take).map(row => JSON.parse(row.event))
-    if (!stream) return json({ events, nextCursor: events.at(-1)?.cursor ?? after, hasMore: rows.length > take })
-    if (this.ctx.getWebSockets().length >= 16) return fail('too_many_streams', 503)
-
-    // No await between reading the replay and attaching the socket: a write cannot fall between them.
-    const [client, server] = Object.values(new WebSocketPair())
-    this.ctx.acceptWebSocket(server, [role])
-    server.send(JSON.stringify({ type: 'ready', after, latestCursor }))
-    for (const event of events) {
-      if (role === 'backend' || event.kind === 'command')
-        server.send(JSON.stringify({ type: 'event', event }))
-    }
-    return new Response(null, { status: 101, webSocket: client })
-  }
-
-  webSocketClose(socket, code) { socket.close(code === 1005 || code === 1006 ? 1000 : code) }
-  webSocketError(socket) { socket.close(1011, 'stream error') }
 }

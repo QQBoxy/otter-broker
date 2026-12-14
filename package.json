@@ -1,1 +1,1 @@
-{"name":"otter-broker","version":"0.1.0","private":true,"type":"module","scripts":{"test":"sh test/run.sh","test:topics":"sh test/run.sh topics"},"devDependencies":{"wrangler":"4.158.0","ws":"8.23.2"}}
+{"name":"otter-broker","version":"0.1.0","private":true,"type":"module","scripts":{"test":"sh test/run.sh"},"devDependencies":{"wrangler":"4.158.0","ws":"8.23.2"}}

@@ -1,2 +1,1 @@
-BACKEND_TOKEN="replace-with-a-unique-backend-token"
-DEVICE_TOKENS_JSON='{"A":"replace-with-a-unique-device-a-token","B":"replace-with-a-unique-device-b-token"}'
+BROKER_TOKEN=replace-with-a-random-local-token
