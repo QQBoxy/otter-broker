@@ -26,6 +26,6 @@ Broker 對電風扇和小夜燈既有的控制主題會在裝置訂閱後查詢�
 
 ## 部署與測試
 
-正式版經 PR 合併到 `main` 後，由 GitHub Actions 使用 `production` 環境的 Cloudflare 憑證部署。Broker 的 Worker Secret `BROKER_TOKEN` 供裝置連線使用。HTTPS `GET /health` 只確認 Worker 存活，不驗證 WebSocket 握手或裝置狀態。客戶端應驗證 TLS 憑證。
+PR 通過檢查並合併到 `main` 後，沿用既有的 Cloudflare Workers Builds 部署流程。GitHub Actions 執行 Broker 測試。Broker 的 Worker Secret `BROKER_TOKEN` 供裝置連線使用。HTTPS `GET /health` 只確認 Worker 存活，不驗證 WebSocket 握手或裝置狀態。客戶端應驗證 TLS 憑證。
 
 本機測試（Node.js 24、OpenSSL）：`npm ci && npm test`。線上模擬測試：在終端安全載入 `BROKER_TOKEN` 後，執行 `node test/topic-smoke.mjs wss://broker.qqboxy.com/v1/ws`；使用每次新生成的模擬主題，不碰真機。
