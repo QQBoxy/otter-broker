@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
+import { Devices } from './devices.js'
 
 const TTL = 30_000
 const MAX_FRAME = 4096
@@ -47,6 +48,7 @@ export class Broker extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env)
     this.sql = ctx.storage.sql
+    this.devices = new Devices(ctx, (topic, payload) => this.publish(topic, payload))
     this.sql.exec(`CREATE TABLE IF NOT EXISTS topic_messages (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL
     );
@@ -57,7 +59,9 @@ export class Broker extends DurableObject {
     );`)
   }
 
-  fetch(req) {
+  async fetch(req) {
+    const path = new URL(req.url).pathname
+    if (path !== '/v1/ws') return this.internal(req, path)
     const client = req.headers.get('X-Client-ID') ?? ''
     if (!CLIENT.test(client)) return respond('invalid_client_id', 400)
     const [socket, server] = Object.values(new WebSocketPair())
@@ -66,9 +70,34 @@ export class Broker extends DurableObject {
       previous.close(4001, 'Client ID replaced')
     }
     this.ctx.acceptWebSocket(server, [client])
-    server.serializeAttachment({ client, topics: [] })
+    server.serializeAttachment({ client, topics: [], generation: crypto.randomUUID() })
+    this.devices.disconnected()
     this.send(server, { type: 'ready' })
     return new Response(null, { status: 101, webSocket: socket })
+  }
+
+  async internal(req, path) {
+    if (path === '/internal/devices' && req.method === 'GET') return json(this.devices.state())
+    if (path === '/internal/devices/events' && req.method === 'GET') return this.devices.watch(req)
+    if (path === '/internal/session' && req.method === 'DELETE') {
+      const hash = req.headers.get('X-Session-Hash')
+      if (!/^[0-9a-f]{64}$/.test(hash ?? '')) return respond('invalid_session', 400)
+      this.devices.revoke(hash)
+      return new Response(null, { status: 204 })
+    }
+    if (path === '/internal/device-commands' && req.method === 'POST') {
+      const body = await req.json().catch(() => null)
+      const result = await this.devices.command(body?.channel, body?.value)
+      return json({ result }, result === 'invalid' ? 400 : 200)
+    }
+    if (path === '/internal/vacuum-commands' && req.method === 'POST') {
+      const body = await req.json().catch(() => null)
+      if (body?.action !== 'toggle' && body?.action !== 'dock') return respond('invalid_action', 400)
+      this.devices.vacuumChanged()
+      const published = await this.publish('vacuum/control/inTopic', { action: body.action })
+      return published ? new Response(null, { status: 204 }) : respond('buffer_full', 503)
+    }
+    return respond('not_found', 404)
   }
 
   send(ws, frame) {
@@ -100,6 +129,7 @@ export class Broker extends DurableObject {
   async webSocketMessage(ws, raw) {
     const session = ws.deserializeAttachment()
     if (!session || session.inactive) return
+    if (session.viewer) return ws.close(1008, 'Read-only connection')
     const reject = error => this.send(ws, { type: 'error', error })
     if (typeof raw !== 'string' || raw.length > MAX_FRAME || encoder.encode(raw).length > MAX_FRAME)
       return reject('invalid_frame')
@@ -110,7 +140,11 @@ export class Broker extends DurableObject {
     const topic = data.topic
     const sub = session.topics.find(item => item.topic === topic)
     if (data.type === 'subscribe') {
-      if (sub) return this.send(ws, { type: 'subscribed', topic })
+      if (sub) {
+        this.send(ws, { type: 'subscribed', topic })
+        await this.devices.subscribed(ws, topic)
+        return
+      }
       if (session.topics.length >= MAX_TOPICS) return reject('subscription_limit')
       // A new subscription starts at the current head, not at another client's backlog.
       const latest = this.sql.exec('SELECT COALESCE(MAX(seq),0) AS seq FROM topic_messages').one().seq
@@ -119,11 +153,12 @@ export class Broker extends DurableObject {
       session.topics.push(added)
       this.send(ws, { type: 'subscribed', topic })
       this.deliver(ws, session, added)
+      await this.devices.subscribed(ws, topic)
       return
     }
     if (data.type === 'unsubscribe') {
       session.topics = session.topics.filter(item => item !== sub)
-      ws.serializeAttachment(session)
+      this.devices.unsubscribed(ws, session, topic)
       this.sql.exec('DELETE FROM topic_progress WHERE client=? AND topic=?', session.client, topic)
       return this.send(ws, { type: 'unsubscribed', topic })
     }
@@ -138,26 +173,45 @@ export class Broker extends DurableObject {
       return
     }
     if (Object.keys(data).length !== 2 || !Object.hasOwn(data, 'payload')) return reject('invalid_message')
+    if (!await this.publish(topic, data.payload, ws)) reject('buffer_full')
+  }
+
+  async publish(topic, payload, publisher) {
     const now = Date.now()
     this.sql.exec('DELETE FROM topic_messages WHERE expires<=?', now)
     if (this.sql.exec('SELECT COUNT(*) AS count FROM topic_messages').one().count >= MAX_BUFFER)
-      return reject('buffer_full')
-    this.sql.exec('INSERT INTO topic_messages(topic,payload,expires) VALUES(?,?,?)', topic, JSON.stringify(data.payload), now + TTL)
+      return false
+    this.sql.exec('INSERT INTO topic_messages(topic,payload,expires) VALUES(?,?,?)', topic, JSON.stringify(payload), now + TTL)
     for (const peer of this.ctx.getWebSockets()) {
       const target = peer.deserializeAttachment()
       const subscribed = target?.topics?.find(item => item.topic === topic)
       if (subscribed) this.deliver(peer, target, subscribed)
     }
-    this.send(ws, { type: 'published', topic })
+    if (publisher) {
+      this.devices.reported(publisher, topic, payload)
+      this.send(publisher, { type: 'published', topic })
+    }
     // Each write prunes old rows; this alarm also prunes them after the last publisher goes quiet.
     await this.ctx.storage.setAlarm(now + TTL)
+    return true
   }
 
   webSocketClose(socket, code) {
+    const session = socket.deserializeAttachment()
+    if (!session?.viewer) {
+      socket.serializeAttachment({ inactive: true })
+      this.devices.disconnected()
+    }
     socket.close(code === 1005 || code === 1006 ? 1000 : code)
   }
 
-  webSocketError(socket) { socket.close(1011, 'stream error') }
+  webSocketError(socket) {
+    if (!socket.deserializeAttachment()?.viewer) {
+      socket.serializeAttachment({ inactive: true })
+      this.devices.disconnected()
+    }
+    socket.close(1011, 'stream error')
+  }
 
   alarm() {
     this.sql.exec('DELETE FROM topic_messages WHERE expires<=?', Date.now())

@@ -3,5 +3,8 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "durable_objects": { "bindings": [{ "name": "BROKER", "class_name": "Broker" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Broker"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Broker"] }],
+  "previews": {
+    "durable_objects": { "bindings": [{ "name": "BROKER", "class_name": "Broker" }] }
+  }
 }
