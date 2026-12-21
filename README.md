@@ -16,10 +16,16 @@
 
 Broker 發送的資料訊框為 `{"type":"message","topic":"duckfan/power/inTopic","payload":{"value":1},"deliveryId":42}`。發布和狀態回報都只傳 `topic` 與 `payload`；`deliveryId` 是收到後回 ACK 用的，不需要寫入韌體快閃記憶體，也不需要在重連時重傳。
 
-訂閱第一次只收新訊息。重連時用原有的 Client ID 並重新訂閱，Broker 按儲存的進度補送 **30 秒內未確認**的訊息。期限從 Broker 收下算起，不保留最後一筆供新訂閱者讀取。未確認的訊息可能重送，裝置應用冪等的設定指令（例如設為開，而不是切換）。Broker 不解讀訊息，海獺盒子根據 `duckfan/power/outTopic` 回報更新 UI，撥回畫面不發布新指令。
+訂閱第一次只收新訊息。重連時用原有的 Client ID 並重新訂閱，Broker 按儲存的進度補送 **30 秒內未確認**的訊息。期限從 Broker 收下算起，不保留最後一筆供新訂閱者讀取。未確認的訊息可能重送，裝置應用冪等的設定指令（例如設為開，而不是切換）。通用主題仍按原格式轉送。
+
+## 海獺盒子
+
+同一帳戶的海獺盒子 Worker 綁定現有的 `Broker` Durable Object，透過內部入口查詢狀態、發布指令和開啟唯讀 WebSocket。公開 Worker 只提供原有的 `/v1/ws` 和 `/health`。
+
+Broker 對電風扇和小夜燈既有的控制主題會在裝置訂閱後查詢狀態。裝置透過同一條連線回報，Broker 儲存最後讀值並推送給已登入的裝置頁。狀態查詢回覆可更新讀值，指令確認需要裝置另行回報。瀏覽器與裝置連線皆支援 Durable Object 休眠。
 
 ## 部署與測試
 
-Cloudflare Worker 部署指令：`npx wrangler deploy`。設定 Secret `BROKER_TOKEN` 後即可連線。HTTPS `GET /health` 只確認 Worker 存活，不驗證 WebSocket 握手或裝置狀態。客戶端應驗證 TLS 憑證。
+正式版經 PR 合併到 `main` 後，由 GitHub Actions 使用 `production` 環境的 Cloudflare 憑證部署。Broker 的 Worker Secret `BROKER_TOKEN` 供裝置連線使用。HTTPS `GET /health` 只確認 Worker 存活，不驗證 WebSocket 握手或裝置狀態。客戶端應驗證 TLS 憑證。
 
 本機測試（Node.js 24、OpenSSL）：`npm ci && npm test`。線上模擬測試：在終端安全載入 `BROKER_TOKEN` 後，執行 `node test/topic-smoke.mjs wss://broker.qqboxy.com/v1/ws`；使用每次新生成的模擬主題，不碰真機。

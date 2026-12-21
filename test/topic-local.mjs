@@ -16,6 +16,10 @@ try {
   assert.deepEqual(await health.json(), { ok: true })
   for (const [method, path] of [
     ['GET', '/mqtt'],
+    ['GET', '/internal/devices'],
+    ['GET', '/internal/devices/events'],
+    ['POST', '/internal/device-commands'],
+    ['POST', '/internal/vacuum-commands'],
     ['GET', '/devices/sim/commands'],
     ['PUT', '/devices/sim/commands/sample'],
     ['GET', '/devices/sim/results/sample'],
@@ -27,7 +31,7 @@ try {
     assert.equal(response.status, 404, method + ' ' + path)
     assert.deepEqual(await response.json(), { error: 'not_found' })
   }
-  console.log('PASS: health works; removed routes return 404')
+  console.log('PASS: health works; removed and internal routes return 404')
 
   const url = new URL('/v1/ws', base)
   url.protocol = 'wss:'
